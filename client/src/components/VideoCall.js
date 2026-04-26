@@ -137,6 +137,7 @@ function VideoCall() {
   // Whiteboard state
   const [wbColor, setWbColor] = useState('#000000');
   const [wbSize, setWbSize] = useState(5);
+  const [wbTool, setWbTool] = useState('pen'); // 'pen' | 'eraser'
   const wbCanvasRef = useRef(null);
   const wbDrawingRef = useRef(false);
   const wbLastPosRef = useRef({ x: 0, y: 0 });
@@ -217,9 +218,18 @@ function VideoCall() {
 
   // Replay existing strokes when whiteboard opens
   useEffect(() => {
-    if (showWhiteboard && roomInfo?.whiteboardStrokes?.length) {
-      setTimeout(() => replayStrokes(roomInfo.whiteboardStrokes), 50);
-    }
+    if (!showWhiteboard) return;
+    const canvas = wbCanvasRef.current;
+    // Fill white background so eraser reveals white, not transparent
+    setTimeout(() => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (roomInfo?.whiteboardStrokes?.length) {
+        replayStrokes(roomInfo.whiteboardStrokes);
+      }
+    }, 50);
   }, [showWhiteboard]);
 
   useEffect(() => {
@@ -733,20 +743,17 @@ function VideoCall() {
     socket.on('whiteboard-draw', (data) => {
       const canvas = wbCanvasRef.current;
       if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      ctx.beginPath();
-      ctx.moveTo(data.x0, data.y0);
-      ctx.lineTo(data.x1, data.y1);
-      ctx.strokeStyle = data.size === 20 ? 'white' : data.color;
-      ctx.lineWidth = data.size;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.stroke();
+      drawStroke(canvas, data.x0, data.y0, data.x1, data.y1, data.color, data.size, data.isEraser);
     });
 
     socket.on('whiteboard-clear', () => {
       const canvas = wbCanvasRef.current;
-      if (canvas) canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
     });
 
     socket.on('error', (message) => {
@@ -1594,16 +1601,24 @@ function VideoCall() {
     };
   };
 
-  const drawStroke = useCallback((canvas, x0, y0, x1, y1, color, size) => {
+  const drawStroke = useCallback((canvas, x0, y0, x1, y1, color, size, isEraser) => {
     const ctx = canvas.getContext('2d');
+    ctx.save();
+    if (isEraser) {
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.strokeStyle = 'rgba(0,0,0,1)';
+    } else {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.strokeStyle = color;
+    }
     ctx.beginPath();
     ctx.moveTo(x0, y0);
     ctx.lineTo(x1, y1);
-    ctx.strokeStyle = size === 20 ? 'white' : color;
     ctx.lineWidth = size;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.stroke();
+    ctx.restore();
   }, []);
 
   const wbStartDraw = useCallback((e) => {
@@ -1623,13 +1638,14 @@ function VideoCall() {
     const pos = getWbPos(e, canvas);
     const { x: x0, y: y0 } = wbLastPosRef.current;
     const { x: x1, y: y1 } = pos;
-    drawStroke(canvas, x0, y0, x1, y1, wbColor, wbSize);
+    const isEraser = wbTool === 'eraser';
+    drawStroke(canvas, x0, y0, x1, y1, wbColor, wbSize, isEraser);
     wbLastPosRef.current = pos;
     // Emit to other participants
     if (socketRef.current?.connected) {
-      socketRef.current.emit('whiteboard-draw', { x0, y0, x1, y1, color: wbColor, size: wbSize });
+      socketRef.current.emit('whiteboard-draw', { x0, y0, x1, y1, color: wbColor, size: wbSize, isEraser });
     }
-  }, [wbColor, wbSize, drawStroke]);
+  }, [wbColor, wbSize, wbTool, drawStroke]);
 
   const wbEndDraw = useCallback((e) => {
     e.preventDefault();
@@ -1639,7 +1655,10 @@ function VideoCall() {
   const clearWhiteboard = useCallback(() => {
     const canvas = wbCanvasRef.current;
     if (canvas) {
-      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
     if (socketRef.current?.connected) {
       socketRef.current.emit('whiteboard-clear');
@@ -1650,7 +1669,7 @@ function VideoCall() {
   const replayStrokes = useCallback((strokes) => {
     const canvas = wbCanvasRef.current;
     if (!canvas || !strokes?.length) return;
-    strokes.forEach(s => drawStroke(canvas, s.x0, s.y0, s.x1, s.y1, s.color, s.size));
+    strokes.forEach(s => drawStroke(canvas, s.x0, s.y0, s.x1, s.y1, s.color, s.size, s.isEraser));
   }, [drawStroke]);
 
   const leaveCall = useCallback(() => {
@@ -2220,26 +2239,50 @@ function VideoCall() {
           <div className="whiteboard-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3>🖊 Collaborative Whiteboard</h3>
-              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                {/* Color picker */}
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                {/* Preset color palette */}
+                {['#000000','#e74c3c','#e67e22','#f1c40f','#2ecc71','#3498db','#9b59b6','#ffffff'].map(c => (
+                  <button
+                    key={c}
+                    onClick={() => { setWbColor(c); setWbTool('pen'); }}
+                    title={c}
+                    style={{
+                      width: 24, height: 24, borderRadius: '50%', background: c, border: wbTool === 'pen' && wbColor === c ? '3px solid #3498db' : '2px solid #ccc',
+                      cursor: 'pointer', flexShrink: 0, padding: 0
+                    }}
+                  />
+                ))}
+                {/* Custom color picker */}
                 <input
                   type="color"
                   value={wbColor}
-                  onChange={e => setWbColor(e.target.value)}
-                  title="Pen color"
-                  style={{ width: 32, height: 32, border: 'none', cursor: 'pointer', borderRadius: 4 }}
+                  onChange={e => { setWbColor(e.target.value); setWbTool('pen'); }}
+                  title="Custom color"
+                  style={{ width: 28, height: 28, border: 'none', cursor: 'pointer', borderRadius: 4, padding: 0 }}
                 />
                 {/* Brush size */}
                 <select
                   value={wbSize}
                   onChange={e => setWbSize(Number(e.target.value))}
-                  style={{ padding: '4px 6px', borderRadius: 4, border: 'none', cursor: 'pointer' }}
+                  style={{ padding: '4px 6px', borderRadius: 4, border: '1px solid #ccc', cursor: 'pointer' }}
                 >
                   <option value={2}>Thin</option>
                   <option value={5}>Medium</option>
                   <option value={10}>Thick</option>
-                  <option value={20}>Eraser</option>
+                  <option value={18}>XL</option>
                 </select>
+                {/* Eraser */}
+                <button
+                  onClick={() => setWbTool(wbTool === 'eraser' ? 'pen' : 'eraser')}
+                  title="Eraser"
+                  style={{
+                    padding: '4px 10px', borderRadius: 4, cursor: 'pointer', border: 'none',
+                    background: wbTool === 'eraser' ? '#3498db' : '#ecf0f1',
+                    color: wbTool === 'eraser' ? 'white' : '#333', fontWeight: 600
+                  }}
+                >
+                  🧹 Eraser
+                </button>
                 <button
                   onClick={clearWhiteboard}
                   style={{ padding: '4px 10px', borderRadius: 4, background: '#e74c3c', color: 'white', border: 'none', cursor: 'pointer' }}
@@ -2254,7 +2297,7 @@ function VideoCall() {
                 ref={wbCanvasRef}
                 width={800}
                 height={560}
-                style={{ background: 'white', cursor: 'crosshair', display: 'block', borderRadius: 4 }}
+                style={{ cursor: wbTool === 'eraser' ? 'cell' : 'crosshair', display: 'block', borderRadius: 4 }}
                 onMouseDown={wbStartDraw}
                 onMouseMove={wbDraw}
                 onMouseUp={wbEndDraw}

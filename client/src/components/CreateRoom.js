@@ -74,22 +74,7 @@ function CreateRoom() {
 
       if (response.ok) {
         console.log('✅ Room created successfully');
-        // Save room to localStorage so it shows in Upcoming Meetings on this device
-        const savedRooms = JSON.parse(localStorage.getItem('createdRooms') || '[]');
-        savedRooms.push({
-          id: formData.roomId,
-          roomName: formData.roomName || `${formData.creatorName}'s Meeting`,
-          creatorName: formData.creatorName,
-          meetingDate: formData.meetingDate,
-          meetingTime: formData.meetingTime,
-          meetingEndTime: formData.meetingEndTime || null,
-          isActive: false,
-          participantCount: 0,
-          createdAt: new Date().toISOString()
-        });
-        localStorage.setItem('createdRooms', JSON.stringify(savedRooms));
-
-        // Room created successfully, navigate to the room
+        // Navigate directly to the room — server handles persistence
         navigate(`/room/${formData.roomId}`, {
           state: {
             participantName: formData.creatorName,

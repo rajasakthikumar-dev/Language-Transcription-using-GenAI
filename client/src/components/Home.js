@@ -35,11 +35,37 @@ function getMeetingStatus(event) {
   }
 }
 
+// Filter out rooms whose end time has passed, or whose meeting date is in the past
+// Active (live) rooms are always kept regardless of time
+function filterExpiredRooms(rooms) {
+  const now = new Date();
+  return rooms.filter(event => {
+    // Always keep active/live rooms
+    if (event.isActive) return true;
+    // If end time is set and has passed, remove it
+    if (event.meetingDate && event.meetingEndTime) {
+      try {
+        const endDt = new Date(`${event.meetingDate}T${event.meetingEndTime}:00`);
+        if (now > endDt) return false;
+      } catch { /* keep if parse fails */ }
+    }
+    // If only a date is set and the whole day has passed, remove it
+    if (event.meetingDate && !event.meetingEndTime) {
+      try {
+        // Give until end of that day (23:59:59)
+        const endOfDay = new Date(`${event.meetingDate}T23:59:59`);
+        if (now > endOfDay) return false;
+      } catch { /* keep if parse fails */ }
+    }
+    return true;
+  });
+}
+
 function Home() {
   const [upcomingEvents, setUpcomingEvents] = useState([]);
   const [eventsLoading, setEventsLoading] = useState(true);
 
-  const revealRef   = useScrollReveal();
+  const revealRef   = useScrollReveal({}, [upcomingEvents, eventsLoading]);
   const ripple      = useRipple();
 
   const fetchUpcomingEvents = useCallback(async (showLoader = false) => {
@@ -50,17 +76,14 @@ function Home() {
       const serverRooms = await response.json();
       console.log('✅ Fetched rooms from server:', serverRooms.length);
 
-      // Merge with locally saved rooms (created on this device)
-      const localRooms = JSON.parse(localStorage.getItem('createdRooms') || '[]');
-      const serverIds = new Set(serverRooms.map(r => r.id));
-      const localOnly = localRooms.filter(r => !serverIds.has(r.id));
-      const merged = [...serverRooms, ...localOnly];
-
-      setUpcomingEvents(merged);
+      // Server is the source of truth — filter out expired rooms
+      const active = filterExpiredRooms(serverRooms);
+      setUpcomingEvents(active);
     } catch (error) {
       console.error('❌ Error fetching rooms:', error);
+      // Fallback to localStorage but still filter expired
       const localRooms = JSON.parse(localStorage.getItem('createdRooms') || '[]');
-      setUpcomingEvents(localRooms);
+      setUpcomingEvents(filterExpiredRooms(localRooms));
     } finally {
       setEventsLoading(false);
     }
@@ -85,6 +108,7 @@ function Home() {
       console.log('🔔 New room created (socket):', newRoom.id);
       setUpcomingEvents(prev => {
         if (prev.find(r => r.id === newRoom.id)) return prev;
+        if (filterExpiredRooms([newRoom]).length === 0) return prev; // skip if already expired
         return [newRoom, ...prev];
       });
     });
