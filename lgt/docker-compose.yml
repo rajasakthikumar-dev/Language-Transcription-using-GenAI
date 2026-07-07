@@ -1,0 +1,21 @@
+version: "3.9"
+
+services:
+
+  backend:
+    build:
+      context: ./server
+    container_name: video-backend
+    ports:
+      - "5001:5001"
+    env_file:
+      - ./server/.env
+
+  frontend:
+    build:
+      context: ./client
+    container_name: video-frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
