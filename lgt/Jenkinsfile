@@ -11,7 +11,6 @@ pipeline {
             }
         }
 
-
         stage('Install Server Packages') {
             steps {
                 dir('server') {
@@ -19,7 +18,6 @@ pipeline {
                 }
             }
         }
-
 
         stage('Install Client Packages') {
             steps {
@@ -29,7 +27,6 @@ pipeline {
             }
         }
 
-
         stage('Build React') {
             steps {
                 dir('client') {
@@ -38,29 +35,25 @@ pipeline {
             }
         }
 
-
         stage('Stop Old Containers') {
             steps {
-                sh 'docker compose down || true'
+                sh 'docker-compose down || true'
             }
         }
-
 
         stage('Build Docker Images') {
             steps {
-                sh 'docker compose build'
+                sh 'docker-compose build'
             }
         }
 
-
         stage('Run Containers') {
             steps {
-                sh 'docker compose up -d'
+                sh 'docker-compose up -d'
             }
         }
 
     }
-
 
     post {
 
