@@ -3,10 +3,12 @@ import http from "http";
 import { Server } from "socket.io";
 import cors from "cors";
 import dotenv from "dotenv";
-import Groq from "groq-sdk";
+import { SarvamAIClient } from "sarvamai";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { translateText, getLanguageName } from "./services/translationService.js";
+import { isSarvamTTSSupported, generateSpeech } from "./services/ttsService.js";
 
 dotenv.config();
 
@@ -18,7 +20,9 @@ const ALLOWED_ORIGINS = [
   'http://localhost:3001',
   'https://video-meet-client.onrender.com',
   'https://video-meet-aj54.onrender.com',
-  'https://lgt-2.onrender.com'
+  'https://lgt-2.onrender.com',
+  'https://video-call-pro.onrender.com',
+  'https://video-call-pro-1.onrender.com'
 ];
 
 const corsOptions = {
@@ -59,13 +63,19 @@ const io = new Server(server, {
   maxHttpBufferSize: 10 * 1024 * 1024 // 10MB
 });
 
-// Initialize Groq
-let groq = null;
-if (!process.env.GROQ_API_KEY) {
-  console.error('❌ GROQ_API_KEY is not set! Translation will not work.');
+// Initialize Sarvam AI
+let sarvam = null;
+if (!process.env.SARVAM_API_KEY) {
+  console.error('❌ SARVAM_API_KEY is not set! STT and TTS will not work.');
 } else {
-  console.log('✅ GROQ_API_KEY loaded');
-  groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+  console.log('✅ SARVAM_API_KEY loaded');
+  sarvam = new SarvamAIClient({ apiKey: process.env.SARVAM_API_KEY });
+}
+
+// Optional MyMemory email for higher rate limit
+const MYMEMORY_EMAIL = process.env.MYMEMORY_EMAIL || null;
+if (MYMEMORY_EMAIL) {
+  console.log('✅ MyMemory email configured for higher rate limit');
 }
 
 // Use OS temp directory for audio files (works on Render and locally)
@@ -134,16 +144,74 @@ const saveRooms = () => {
 
 // Store rooms and their participants
 const rooms = loadRooms();
+
+const isRoomUpcoming = (room) => {
+  if (room.isActive) return true;
+  const now = new Date();
+  if (room.meetingDate && room.meetingEndTime) {
+    try {
+      const endDt = new Date(`${room.meetingDate}T${room.meetingEndTime}:00`);
+      if (now > endDt) return false;
+    } catch { /* keep if parse fails */ }
+  } else if (room.meetingDate) {
+    try {
+      const endOfDay = new Date(`${room.meetingDate}T23:59:59`);
+      if (now > endOfDay) return false;
+    } catch { /* keep if parse fails */ }
+  }
+  return true;
+};
+
+const sortRoomsBySchedule = (roomList) => {
+  return [...roomList].sort((a, b) => {
+    const aTime = a.meetingDate && a.meetingTime
+      ? new Date(`${a.meetingDate}T${a.meetingTime}:00`).getTime()
+      : new Date(a.createdAt || 0).getTime();
+    const bTime = b.meetingDate && b.meetingTime
+      ? new Date(`${b.meetingDate}T${b.meetingTime}:00`).getTime()
+      : new Date(b.createdAt || 0).getTime();
+    return aTime - bTime;
+  });
+};
+
+const cleanupExpiredRooms = () => {
+  let removed = 0;
+  for (const [id, room] of rooms.entries()) {
+    if (!isRoomUpcoming(room)) {
+      rooms.delete(id);
+      removed++;
+    }
+  }
+  if (removed > 0) {
+    saveRooms();
+    console.log(`🧹 Removed ${removed} expired room(s) from storage`);
+  }
+};
+
+cleanupExpiredRooms();
 const userSockets = new Map();
 // Per-room active speaker lock: roomId → { socketId, lockedAt }
 const activeSpeakers = new Map();
 const SPEAKER_LOCK_TIMEOUT_MS = 12000; // auto-release if server hangs
 
+// ── Audio Processing Backpressure ────────────────────────────────────────────
+// Track pending STT jobs per socket to prevent queue buildup
+const pendingSTTJobs = new Map(); // socketId → count
+const MAX_PENDING_STT_PER_USER = 2; // Allow max 2 concurrent STT jobs per user
+
+// Track chunk sequence numbers for debugging
+const chunkSequence = new Map(); // socketId → sequence number
+
 // Health check endpoint (keeps Render service alive)
+app.get('/', (req, res) => {
+  res.send('Backend is running ✅');
+});
+
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
-    groqConfigured: !!process.env.GROQ_API_KEY,
+    sarvamConfigured: !!process.env.SARVAM_API_KEY,
+    translationProvider: 'MyMemory',
     rooms: rooms.size,
     uptime: process.uptime()
   });
@@ -237,19 +305,24 @@ app.post('/api/rooms', (req, res) => {
 });
 
 app.get('/api/rooms', (req, res) => {
-  console.log('📋 Listing all rooms');
-  const roomList = Array.from(rooms.values()).map(room => ({
-    id: room.id,
-    roomName: room.roomName || `${room.creatorName}'s Meeting`,
-    creatorName: room.creatorName,
-    meetingDate: room.meetingDate,
-    meetingTime: room.meetingTime,
-    meetingEndTime: room.meetingEndTime || null,
-    isActive: room.isActive || false,
-    participantCount: room.participants.length,
-    createdAt: room.createdAt
-  }));
-  console.log(`📊 Total rooms: ${roomList.length}`);
+  console.log('📋 Listing upcoming rooms');
+  cleanupExpiredRooms();
+  const roomList = sortRoomsBySchedule(
+    Array.from(rooms.values())
+      .filter(isRoomUpcoming)
+      .map(room => ({
+        id: room.id,
+        roomName: room.roomName || `${room.creatorName}'s Meeting`,
+        creatorName: room.creatorName,
+        meetingDate: room.meetingDate,
+        meetingTime: room.meetingTime,
+        meetingEndTime: room.meetingEndTime || null,
+        isActive: room.isActive || false,
+        participantCount: room.participants.length,
+        createdAt: room.createdAt
+      }))
+  );
+  console.log(`📊 Upcoming rooms: ${roomList.length}`);
   res.json(roomList);
 });
 
@@ -270,24 +343,6 @@ app.post('/api/rooms/:roomId/verify', (req, res) => {
     console.log(`❌ Invalid passcode for room ${roomId}`);
     return res.status(401).json({ error: 'Invalid passcode' });
   }
-
-  // Check if meeting has started (optional - allow early join by default)
-  // Uncomment to enforce strict start time:
-  // if (room.meetingDate && room.meetingTime) {
-  //   try {
-  //     const startDt = new Date(`${room.meetingDate}T${room.meetingTime}:00`);
-  //     const now = new Date();
-  //     if (now < startDt) {
-  //       const minutesUntil = Math.ceil((startDt - now) / 60000);
-  //       return res.status(403).json({ 
-  //         error: `Meeting hasn't started yet. Starts in ${minutesUntil} minute(s).`,
-  //         startsAt: startDt.toISOString()
-  //       });
-  //     }
-  //   } catch (e) {
-  //     console.error('Error parsing meeting time:', e);
-  //   }
-  // }
   
   console.log(`✅ Room ${roomId} verified successfully`);
   res.json({ 
@@ -308,10 +363,10 @@ io.on("connection", socket => {
   // Audio transcription and translation
   socket.on("send-audio", async (audioData) => {
     try {
-      if (!groq) {
+      if (!sarvam) {
         socket.emit("transcription-error", { 
-          error: "Translation service not configured",
-          details: "GROQ_API_KEY is not set" 
+          error: "STT service not configured",
+          details: "SARVAM_API_KEY is not set" 
         });
         return;
       }
@@ -323,24 +378,28 @@ io.on("connection", socket => {
       // Convert base64 audio to file
       const buffer = Buffer.from(audio.split(",")[1], "base64");
       const tempFilePath = path.join(TEMP_DIR, `vm_temp_${socket.id}_${Date.now()}.wav`);
-      fs.writeFileSync(tempFilePath, buffer);
+      
+      // ASYNC file write - don't block event loop
+      await fs.promises.writeFile(tempFilePath, buffer);
       console.log(`✅ Audio file created: ${tempFilePath} (${buffer.length} bytes)`);
 
-      // Transcribe audio using Whisper
-      console.log(`🎙️ Sending to Groq Whisper...`);
+      // Transcribe audio using Sarvam Saaras v3
+      console.log(`🎙️ Sending to Sarvam Saaras v3...`);
       let text;
+      let detectedLanguage = 'ta'; // Default Tamil
       try {
-        const transcription = await groq.audio.transcriptions.create({
+        const transcription = await sarvam.speechToText.transcribe({
           file: fs.createReadStream(tempFilePath),
-          model: "whisper-large-v3",
-          response_format: "json"
+          model: "saaras:v3",
+          language_code: "ta-IN", // Tamil
+          mode: "transcribe"
         });
 
-        text = transcription.text;
+        text = transcription.transcript;
         console.log(`📝 Transcribed: ${text}`);
       } catch (transcriptionError) {
         console.error(`❌ Transcription failed:`, transcriptionError.message);
-        fs.unlinkSync(tempFilePath);
+        await fs.promises.unlink(tempFilePath).catch(() => {});
         socket.emit("transcription-error", { 
           error: "Failed to transcribe audio",
           details: transcriptionError.message 
@@ -349,34 +408,11 @@ io.on("connection", socket => {
       }
 
       // Get language name for better translation
-      const languageNames = {
-        'en': 'English', 'es': 'Spanish', 'fr': 'French', 'de': 'German',
-        'it': 'Italian', 'pt': 'Portuguese', 'ru': 'Russian', 'ja': 'Japanese',
-        'ko': 'Korean', 'zh': 'Chinese', 'ar': 'Arabic', 'hi': 'Hindi',
-        'tr': 'Turkish', 'nl': 'Dutch', 'pl': 'Polish'
-      };
-      
-      const targetLangName = languageNames[targetLanguage] || 'Spanish';
+      const targetLangName = getLanguageName(targetLanguage);
 
-      // Translate text to target language
+      // Translate text to target language using MyMemory
       console.log(`🔄 Translating to ${targetLangName}...`);
-      const translation = await groq.chat.completions.create({
-        model: "llama-3.3-70b-versatile",
-        messages: [
-          { 
-            role: "system", 
-            content: `You are a professional translator. Translate the given text to ${targetLangName}. Only provide the translation, no explanations.` 
-          },
-          { 
-            role: "user", 
-            content: text 
-          }
-        ],
-        temperature: 0.3,
-        max_tokens: 1024
-      });
-
-      const translatedText = translation.choices[0].message.content;
+      const translatedText = await translateText(text, detectedLanguage, targetLanguage, MYMEMORY_EMAIL);
       console.log(`🌐 Translated to ${targetLangName}: ${translatedText}`);
 
       // Send original + translated text back
@@ -387,8 +423,8 @@ io.on("connection", socket => {
         targetLanguageName: targetLangName
       });
 
-      // Delete temp file
-      fs.unlinkSync(tempFilePath);
+      // Delete temp file ASYNC
+      await fs.promises.unlink(tempFilePath).catch(() => {});
       console.log(`✅ Audio processing complete for ${socket.id}`);
 
     } catch (err) {
@@ -401,184 +437,377 @@ io.on("connection", socket => {
   });
 
   // Continuous audio translation - broadcasts to all participants
-  socket.on("continuous-audio", async (audioData) => {
-    try {
-      if (!groq) {
-        console.log(`❌ Translation service not configured`);
-        return;
-      }
-
-      const { audio, roomId, speakerName, speakerLanguage } = audioData;
-
-      const room = rooms.get(roomId);
-      if (!room) {
-        console.log(`❌ Room ${roomId} not found`);
-        return;
-      }
-
-      // ── Speaker lock: only one active speaker per room ───────────────────
-      const now = Date.now();
-      const current = activeSpeakers.get(roomId);
-
-      if (current && current.socketId !== socket.id) {
-        // Auto-release stale lock (in case previous processing hung)
-        if (now - current.lockedAt < SPEAKER_LOCK_TIMEOUT_MS) {
-          console.log(`🔒 Room ${roomId} busy — ${current.speakerName} is speaking, dropping ${speakerName}'s chunk`);
-          socket.emit('speaker-busy', { activeSpeaker: current.speakerName });
-          return;
-        }
-        console.log(`⏰ Stale speaker lock released for ${current.speakerName}`);
-      }
-
-      // Acquire lock
-      activeSpeakers.set(roomId, { socketId: socket.id, speakerName, lockedAt: now });
-      console.log(`🔓 Speaker lock acquired: ${speakerName} in room ${roomId}`);
-
-      console.log(`🎤 Audio chunk | Speaker: ${speakerName} | Room: ${roomId} | Size: ${audio ? audio.length : 0} chars`);
-
-      // Convert base64 audio to file
-      if (!audio || !audio.includes(',')) {
-        console.log(`❌ Invalid audio data format`);
-        activeSpeakers.delete(roomId);
-        return;
-      }
-
-      const buffer = Buffer.from(audio.split(",")[1], "base64");
-
-      // Reject suspiciously small buffers (pure silence / codec header only)
-      if (buffer.length < 1000) {
-        console.log(`⚠️ Buffer too small (${buffer.length}B), skipping`);
-        activeSpeakers.delete(roomId);
-        return;
-      }
-
-      const tempFilePath = path.join(TEMP_DIR, `vm_temp_${socket.id}_${Date.now()}.wav`);
-      fs.writeFileSync(tempFilePath, buffer);
-
-      // Transcribe
-      let text;
+  // OPTIMIZED: Non-blocking, with backpressure to prevent queue buildup
+  socket.on("continuous-audio", (audioData) => {
+    // Increment and track chunk sequence for this socket
+    const currentSeq = (chunkSequence.get(socket.id) || 0) + 1;
+    chunkSequence.set(socket.id, currentSeq);
+    
+    console.log(`[SERVER] 📥 Received continuous-audio chunk #${currentSeq} from ${socket.id}`);
+    
+    // Check backpressure BEFORE processing
+    const pendingCount = pendingSTTJobs.get(socket.id) || 0;
+    
+    if (pendingCount >= MAX_PENDING_STT_PER_USER) {
+      // Drop this chunk - server is overloaded for this user
+      console.log(`[SERVER] ⚠️ Backpressure: Dropping chunk #${currentSeq} from ${socket.id} (${pendingCount} pending)`);
+      return;
+    }
+    
+    // Increment pending counter
+    pendingSTTJobs.set(socket.id, pendingCount + 1);
+    console.log(`[SERVER] ✅ Accepted chunk #${currentSeq} (pending: ${pendingCount + 1}/${MAX_PENDING_STT_PER_USER})`);
+    
+    // Process audio asynchronously - don't block Socket.io event loop
+    // Fire-and-forget: handler returns immediately, processing continues in background
+    (async () => {
+      const processingStartTime = Date.now();
+      
       try {
-        const transcriptionParams = {
-          file: fs.createReadStream(tempFilePath),
-          model: "whisper-large-v3",
-          response_format: "json"
-        };
-        // If the speaker's language is known, pass it as a hint to Whisper
-        // This significantly improves accuracy in noisy/accented speech
-        if (speakerLanguage) {
-          transcriptionParams.language = speakerLanguage;
-          console.log(`🌐 Whisper language hint: ${speakerLanguage}`);
-        }
-        const transcription = await groq.audio.transcriptions.create(transcriptionParams);
-        text = transcription.text?.trim();
-        console.log(`📝 Transcribed: "${text}"`);
-
-        if (!text || text.length < 2) {
-          console.log(`⚠️ Empty/too-short transcription, skipping`);
-          fs.unlinkSync(tempFilePath);
-          activeSpeakers.delete(roomId);
+        if (!sarvam) {
+          console.log(`❌ STT service not configured`);
           return;
         }
 
-        // Filter Whisper hallucinations — common silence artifacts
-        const HALLUCINATIONS = [
-          /^(thank you|thanks|you|bye|goodbye|\.+|,+|\s+)$/i,
-          /^\[.*\]$/, // e.g. [Music], [Applause]
-          /^(um+|uh+|hmm+|ah+)$/i
-        ];
-        if (HALLUCINATIONS.some(re => re.test(text))) {
-          console.log(`🚫 Hallucination filtered: "${text}"`);
-          fs.unlinkSync(tempFilePath);
-          activeSpeakers.delete(roomId);
+        const { audio, roomId, speakerName, speakerLanguage } = audioData;
+
+        const room = rooms.get(roomId);
+        if (!room) {
+          console.log(`❌ Room ${roomId} not found`);
           return;
         }
-      } catch (transcriptionError) {
-        console.error(`❌ Transcription failed:`, transcriptionError.message);
-        try { fs.unlinkSync(tempFilePath); } catch (e) {}
-        activeSpeakers.delete(roomId);
-        return;
-      }
 
-      // Language map
-      const languageNames = {
-        'en': 'English', 'es': 'Spanish', 'fr': 'French', 'de': 'German',
-        'it': 'Italian', 'pt': 'Portuguese', 'ru': 'Russian', 'ja': 'Japanese',
-        'ko': 'Korean', 'zh': 'Chinese', 'ar': 'Arabic', 'hi': 'Hindi',
-        'tr': 'Turkish', 'nl': 'Dutch', 'pl': 'Polish'
-      };
+        // ── Lightweight speaker tracking (not a blocking lock) ───────────────
+        const now = Date.now();
+        const current = activeSpeakers.get(roomId);
 
-      // Group other participants by their preferred translation language
-      const participantsByLanguage = new Map();
-      room.participants
-        .filter(p => p.id !== socket.id)
-        .forEach(participant => {
-          const lang = participant.translationLanguage || 'en';
-          if (!participantsByLanguage.has(lang)) participantsByLanguage.set(lang, []);
-          participantsByLanguage.get(lang).push(participant);
+        // Track but don't block - allow concurrent processing
+        activeSpeakers.set(roomId, { socketId: socket.id, speakerName, lockedAt: now });
+        console.log(`[STT] 🎤 Chunk #${currentSeq} | Speaker: ${speakerName} | Room: ${roomId} | Base64 size: ${audio ? audio.length : 0} chars`);
+
+        // Convert base64 audio to file
+        if (!audio || !audio.includes(',')) {
+          console.log(`[STT] ❌ Chunk #${currentSeq}: Invalid audio data format`);
+          return;
+        }
+
+        const buffer = Buffer.from(audio.split(",")[1], "base64");
+
+        // Reject suspiciously small buffers (pure silence / codec header only)
+        if (buffer.length < 1000) {
+          console.log(`[STT] ⚠️ Chunk #${currentSeq}: Buffer too small (${buffer.length}B), skipping`);
+          return;
+        }
+
+        // ── CRITICAL: Determine correct file extension from MIME type ────────
+        // Client sends audio/webm or audio/webm;codecs=opus
+        // We must save with correct extension for Sarvam to recognize format
+        let fileExtension = '.webm'; // Default for WebM
+        let mimePrefix = 'audio/webm';
+        
+        // Check data URL prefix to determine actual format
+        if (audio.startsWith('data:audio/webm')) {
+          fileExtension = '.webm';
+          mimePrefix = 'audio/webm';
+        } else if (audio.startsWith('data:audio/ogg')) {
+          fileExtension = '.ogg';
+          mimePrefix = 'audio/ogg';
+        } else if (audio.startsWith('data:audio/wav')) {
+          fileExtension = '.wav';
+          mimePrefix = 'audio/wav';
+        } else if (audio.startsWith('data:audio/mp4')) {
+          fileExtension = '.mp4';
+          mimePrefix = 'audio/mp4';
+        }
+
+        const tempFilePath = path.join(TEMP_DIR, `vm_temp_${socket.id}_${Date.now()}${fileExtension}`);
+        
+        console.log(`[STT] Chunk #${currentSeq}: Audio format detected: ${mimePrefix}, extension: ${fileExtension}, size: ${buffer.length}B`);
+        
+        // ── DIAGNOSTIC: Inspect actual file format ──────────────────────────
+        // Log first 16 bytes to verify container format
+        const headerHex = buffer.slice(0, Math.min(16, buffer.length))
+          .toString('hex')
+          .match(/.{2}/g)
+          .join(' ');
+        
+        console.log(`[STT] Chunk #${currentSeq}: File header (first 16 bytes): ${headerHex}`);
+        
+        // Detect actual format from magic bytes
+        let detectedFormat = 'unknown';
+        if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+          detectedFormat = 'WebM/Matroska (EBML)';
+        } else if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) {
+          detectedFormat = 'OGG';
+        } else if (buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46) {
+          detectedFormat = 'WAV/RIFF';
+        } else if (buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70) {
+          detectedFormat = 'MP4/ftyp';
+        }
+        
+        console.log(`[STT] Chunk #${currentSeq}: Detected format from magic bytes: ${detectedFormat}`);
+        console.log(`[STT] Chunk #${currentSeq}: MIME from data URL: ${mimePrefix}, File extension: ${fileExtension}`);
+        
+        // Verify format consistency
+        if (mimePrefix === 'audio/webm' && !detectedFormat.includes('WebM')) {
+          console.warn(`[STT] ⚠️ Chunk #${currentSeq}: FORMAT MISMATCH - MIME says WebM but magic bytes say ${detectedFormat}`);
+        }
+        if (mimePrefix === 'audio/ogg' && !detectedFormat.includes('OGG')) {
+          console.warn(`[STT] ⚠️ Chunk #${currentSeq}: FORMAT MISMATCH - MIME says OGG but magic bytes say ${detectedFormat}`);
+        }
+        if (mimePrefix === 'audio/wav' && !detectedFormat.includes('WAV')) {
+          console.warn(`[STT] ⚠️ Chunk #${currentSeq}: FORMAT MISMATCH - MIME says WAV but magic bytes say ${detectedFormat}`);
+        }
+        
+        // ASYNC file write - don't block event loop
+        await fs.promises.writeFile(tempFilePath, buffer);
+
+        // ── Audio Energy Validation (prevents STT on noise/silence) ─────────
+        // Calculate RMS from raw audio buffer to detect low-energy audio
+        // Note: Buffer format from client is WebM/Opus encoded, but we can estimate
+        // energy from the raw bytes as a heuristic check
+        try {
+          // Simple energy check: count non-zero bytes and check variance
+          let nonZeroBytes = 0;
+          let sum = 0;
+          const sampleSize = Math.min(buffer.length, 4000); // Check first 4KB
+          
+          for (let i = 0; i < sampleSize; i++) {
+            const byte = buffer[i];
+            if (byte !== 0) nonZeroBytes++;
+            sum += Math.abs(byte - 128); // Distance from silence (128 = DC offset)
+          }
+          
+          const averageDeviation = sum / sampleSize;
+          const nonZeroRatio = nonZeroBytes / sampleSize;
+          
+          // Conservative thresholds: very low energy = skip STT
+          const MIN_AVERAGE_DEVIATION = 5;  // Below this = likely silence/noise
+          const MIN_NON_ZERO_RATIO = 0.3;   // Below this = too much silence
+          
+          if (averageDeviation < MIN_AVERAGE_DEVIATION || nonZeroRatio < MIN_NON_ZERO_RATIO) {
+            console.log(`[STT] Chunk #${currentSeq}: Skipping low-energy audio (deviation: ${averageDeviation.toFixed(2)}, non-zero: ${(nonZeroRatio * 100).toFixed(1)}%)`);
+            await fs.promises.unlink(tempFilePath).catch(() => {});
+            return;
+          }
+          
+          console.log(`[STT] Chunk #${currentSeq}: Audio energy acceptable (deviation: ${averageDeviation.toFixed(2)}, non-zero: ${(nonZeroRatio * 100).toFixed(1)}%)`);
+        } catch (energyCheckError) {
+          // If energy check fails, proceed anyway (don't block legitimate speech)
+          console.warn(`⚠️ Audio energy check failed: ${energyCheckError.message}, proceeding to STT`);
+        }
+
+        console.log(`[STT] Chunk #${currentSeq}: Sending to Sarvam Saaras v3 (${buffer.length} bytes, format: ${mimePrefix})`);
+
+        // Transcribe using Sarvam Saaras v3
+        let text;
+        let sttDuration = 0; // Track STT timing
+        let detectedLanguage = speakerLanguage || 'ta'; // Use hint or default Tamil
+        const sttStartTime = Date.now();
+        
+        try {
+          const transcriptionParams = {
+            file: fs.createReadStream(tempFilePath),
+            model: "saaras:v3",
+            mode: "transcribe"
+          };
+          
+          // If the speaker's language is known, pass it as a hint to Saaras
+          if (speakerLanguage) {
+            // Map app language codes to Sarvam codes
+            const sarvamLangMap = {
+              'ta': 'ta-IN',
+              'hi': 'hi-IN',
+              'en': 'en-IN',
+              'bn': 'bn-IN',
+              'te': 'te-IN',
+              'kn': 'kn-IN',
+              'ml': 'ml-IN',
+              'mr': 'mr-IN',
+              'gu': 'gu-IN',
+              'pa': 'pa-IN',
+              'or': 'od-IN',   // Odia: app code 'or' → Sarvam 'od-IN'
+              'od': 'od-IN',   // Legacy alias
+              'ur': 'ur-IN',   // Urdu
+              'as': 'as-IN'    // Assamese
+            };
+            const sarvamLang = sarvamLangMap[speakerLanguage] || 'ta-IN';
+            transcriptionParams.language_code = sarvamLang;
+            console.log(`🌐 Saaras language hint: ${sarvamLang}`);
+          }
+          
+          const transcription = await sarvam.speechToText.transcribe(transcriptionParams);
+          text = transcription.transcript?.trim();
+          
+          sttDuration = Date.now() - sttStartTime;
+          console.log(`[STT] Chunk #${currentSeq}: Transcript received [${sttDuration}ms]: "${text}"`);
+
+          if (!text || text.length < 2) {
+            console.log(`[STT] Chunk #${currentSeq}: Empty/too-short transcription, skipping`);
+            await fs.promises.unlink(tempFilePath).catch(() => {});
+            return;
+          }
+
+          // Filter common silence artifacts
+          const HALLUCINATIONS = [
+            /^(thank you|thanks|you|bye|goodbye|\.+|,+|\s+)$/i,
+            /^\[.*\]$/, // e.g. [Music], [Applause]
+            /^(um+|uh+|hmm+|ah+)$/i
+          ];
+          if (HALLUCINATIONS.some(re => re.test(text))) {
+            console.log(`[STT] Chunk #${currentSeq}: Hallucination filtered: "${text}"`);
+            await fs.promises.unlink(tempFilePath).catch(() => {});
+            return;
+          }
+        } catch (transcriptionError) {
+          console.error(`[STT] Chunk #${currentSeq}: Transcription failed: ${transcriptionError.message}`);
+          if (transcriptionError.statusCode) {
+            console.error(`[STT] Chunk #${currentSeq}: Status code: ${transcriptionError.statusCode}`);
+          }
+          if (transcriptionError.body) {
+            console.error(`[STT] Chunk #${currentSeq}: Error body:`, JSON.stringify(transcriptionError.body));
+          }
+          await fs.promises.unlink(tempFilePath).catch(() => {});
+          return;
+        }
+
+        // Clean up temp file ASAP
+        await fs.promises.unlink(tempFilePath).catch(() => {});
+
+        // Group other participants by their preferred translation language
+        const participantsByLanguage = new Map();
+        room.participants
+          .filter(p => p.id !== socket.id)
+          .forEach(participant => {
+            const lang = participant.translationLanguage || 'en';
+            if (!participantsByLanguage.has(lang)) participantsByLanguage.set(lang, []);
+            participantsByLanguage.get(lang).push(participant);
+          });
+
+        if (participantsByLanguage.size === 0) {
+          console.log(`[TRANSLATION] Chunk #${currentSeq}: No other participants to translate for`);
+          return;
+        }
+
+        console.log(`[TRANSLATION] Chunk #${currentSeq}: Translating to ${participantsByLanguage.size} language(s)`);
+
+        // OPTIMIZED: Translate in parallel, send each immediately (don't wait for all)
+        // This allows fast translations to reach users while slow ones are still processing
+        Array.from(participantsByLanguage.entries()).forEach(async ([targetLang, participants]) => {
+          const translationStartTime = Date.now();
+          
+          try {
+            const targetLangName = getLanguageName(targetLang);
+            console.log(`[TRANSLATION] Translating to ${targetLangName}...`);
+
+            // Translate using MyMemory - each language independent
+            const translatedText = await translateText(text, detectedLanguage, targetLang, MYMEMORY_EMAIL);
+            
+            const translationDuration = Date.now() - translationStartTime;
+            
+            if (!translatedText) {
+              console.log(`[TRANSLATION] Translation to ${targetLangName} returned empty`);
+              return;
+            }
+
+            console.log(`[TRANSLATION] Chunk #${currentSeq} → ${targetLangName}: "${translatedText}"`);
+
+            // Send immediately to participants (don't wait)
+            participants.forEach(participant => {
+              const participantSocket = io.sockets.sockets.get(participant.id);
+              if (participantSocket) {
+                console.log(`[SOCKET] Emitting participant-translation to ${participant.name} (${participant.id})`);
+                participantSocket.emit('participant-translation', {
+                  original: text,
+                  translated: translatedText,
+                  targetLanguage: targetLang,
+                  targetLanguageName: targetLangName,
+                  speakerName,
+                  timestamp: Date.now() // Add timestamp for client-side ordering
+                });
+              }
+            });
+          } catch (err) {
+            console.error(`[TRANSLATION] Error for ${targetLang}: ${err.message}`);
+          }
         });
 
-      if (participantsByLanguage.size === 0) {
-        console.log(`⚠️ No other participants to translate for`);
-        fs.unlinkSync(tempFilePath);
-        activeSpeakers.delete(roomId);
+        // Done - processing continues independently per language
+        
+        const totalProcessingTime = Date.now() - processingStartTime;
+        console.log(`[STT] ⏱️ Chunk #${currentSeq} total processing: ${totalProcessingTime}ms (STT: ${sttDuration}ms)`);
+
+      } catch (err) {
+        console.error(`[STT] ❌ Chunk #${currentSeq} error:`, err.message);
+      } finally {
+        // Always decrement pending counter
+        const current = pendingSTTJobs.get(socket.id) || 0;
+        pendingSTTJobs.set(socket.id, Math.max(0, current - 1));
+      }
+    })();
+  });
+
+  // NEW: TTS endpoint for Sarvam Bulbul v3
+  socket.on("request-tts", async ({ text, targetLanguage }) => {
+    const ttsStartTime = Date.now();
+    
+    try {
+      if (!sarvam) {
+        socket.emit("tts-error", { error: "TTS service not configured" });
         return;
       }
 
-      // Translate once per unique target language, send to all who need it
-      const translationPromises = Array.from(participantsByLanguage.entries()).map(async ([targetLang, participants]) => {
+      console.log(`[TTS] Request: "${text}" → ${targetLanguage}`);
+
+      // Check if language is supported by Sarvam TTS
+      if (isSarvamTTSSupported(targetLanguage)) {
+        console.log(`[TTS] Using Sarvam Bulbul v3 for ${targetLanguage}`);
+        
+        // Add timeout for TTS - don't wait forever
+        const TTS_TIMEOUT_MS = 5000; // 5 seconds max
+        const timeoutPromise = new Promise((_, reject) => 
+          setTimeout(() => reject(new Error('TTS timeout')), TTS_TIMEOUT_MS)
+        );
+        
         try {
-          const targetLangName = languageNames[targetLang] || 'English';
-          console.log(`🔄 Translating to ${targetLangName}...`);
-
-          const translation = await groq.chat.completions.create({
-            model: "llama-3.3-70b-versatile",
-            messages: [
-              {
-                role: "system",
-                content: `You are a professional real-time interpreter. Translate the following speech to ${targetLangName}. Output only the translation, nothing else.`
-              },
-              { role: "user", content: text }
-            ],
-            temperature: 0.2,
-            max_tokens: 512
+          const audio = await Promise.race([
+            generateSpeech(text, targetLanguage, process.env.SARVAM_API_KEY),
+            timeoutPromise
+          ]);
+          
+          const ttsDuration = Date.now() - ttsStartTime;
+          
+          // Convert audio buffer to base64
+          const audioBase64 = `data:audio/wav;base64,${audio.toString('base64')}`;
+          
+          socket.emit("tts-result", {
+            audio: audioBase64,
+            provider: "sarvam",
+            language: targetLanguage
           });
-
-          const translatedText = translation.choices[0].message.content?.trim();
-          if (!translatedText) return;
-
-          console.log(`✅ → ${targetLangName}: "${translatedText}"`);
-
-          participants.forEach(participant => {
-            const participantSocket = io.sockets.sockets.get(participant.id);
-            if (participantSocket) {
-              participantSocket.emit('participant-translation', {
-                original: text,
-                translated: translatedText,
-                targetLanguage: targetLang,
-                targetLanguageName: targetLangName,
-                speakerName
-              });
-            }
+          
+          console.log(`[TTS] Generated [${ttsDuration}ms] for ${targetLanguage}`);
+        } catch (ttsError) {
+          // Timeout or TTS failure - fallback to browser
+          console.warn(`[TTS] Sarvam failed/timeout: ${ttsError.message}, falling back to browser`);
+          socket.emit("tts-fallback", {
+            text,
+            language: targetLanguage,
+            reason: ttsError.message
           });
-        } catch (err) {
-          console.error(`❌ Translation error for ${targetLang}:`, err.message);
         }
-      });
-
-      await Promise.all(translationPromises);
-      fs.unlinkSync(tempFilePath);
-
-      // Release speaker lock
-      activeSpeakers.delete(roomId);
-      console.log(`🔓 Speaker lock released: ${speakerName}`);
+      } else {
+        console.log(`[TTS] ${targetLanguage} not supported by Sarvam, using browser TTS`);
+        socket.emit("tts-fallback", {
+          text,
+          language: targetLanguage,
+          reason: "Language not supported by Sarvam TTS"
+        });
+      }
 
     } catch (err) {
-      console.error("❌ Error processing continuous audio:", err.message);
-      // Always release lock on error
-      try {
-        const { roomId } = audioData || {};
-        if (roomId) activeSpeakers.delete(roomId);
-      } catch (e) {}
+      console.error("❌ TTS error:", err.message);
+      socket.emit("tts-error", { error: err.message });
     }
   });
 
@@ -1005,6 +1234,12 @@ io.on("connection", socket => {
   socket.on("disconnect", () => {
     console.log(`🔌 Client disconnected: ${socket.id}`);
     
+    // Clean up pending STT jobs counter
+    pendingSTTJobs.delete(socket.id);
+    
+    // Clean up chunk sequence tracker
+    chunkSequence.delete(socket.id);
+    
     // Clean up any temp files for this socket
     try {
       const files = fs.readdirSync(TEMP_DIR);
@@ -1076,12 +1311,14 @@ io.on("connection", socket => {
   });
 });
 
-const PORT = process.env.PORT || 5001;
+const PORT = process.env.PORT || 10000;
 
 server.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log("📹 WebRTC signaling server ready - ADMIN PRIVILEGES ENABLED");
-  console.log("🎤 Audio translation powered by Groq (Whisper + Llama 3.3)");
+  console.log("🎤 Audio STT powered by Sarvam AI Saaras v3");
+  console.log("🌐 Translation powered by MyMemory API");
+  console.log("🔊 TTS powered by Sarvam AI Bulbul v3 + browser fallback");
   console.log("👑 Admin can remove participants and end meetings");
   console.log("💬 Chat and reactions enabled");
   console.log("🖐️ Raise hand functionality enabled");

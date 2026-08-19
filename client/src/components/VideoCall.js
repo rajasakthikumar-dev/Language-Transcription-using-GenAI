@@ -6,6 +6,11 @@ import LanguageSelector from './LanguageSelector';
 import { useNoiseSuppression } from '../hooks/useNoiseSuppression';
 import './VideoCall.css';
 
+// Languages supported by Sarvam Bulbul v3 TTS
+// NOTE: Urdu ('ur') and Assamese ('as') are NOT supported by Sarvam TTS
+// They will automatically fallback to browser speechSynthesis
+const SARVAM_SUPPORTED_LANGUAGES = ['en', 'hi', 'bn', 'ta', 'te', 'kn', 'ml', 'mr', 'gu', 'pa', 'or'];
+
 function VideoCall() {
   const { roomId } = useParams();
   const location = useLocation();
@@ -34,7 +39,7 @@ function VideoCall() {
   
   // Translation state
   const [translationEnabled, setTranslationEnabled] = useState(false);
-  const [translationLanguage, setTranslationLanguage] = useState('es');
+  const [translationLanguage, setTranslationLanguage] = useState('en');
   const [isTranslating, setIsTranslating] = useState(false);
   const [transcriptionResults, setTranscriptionResults] = useState([]);
   const [showTranscriptions, setShowTranscriptions] = useState(false);
@@ -67,60 +72,153 @@ function VideoCall() {
   const ttsQueueRef = useRef([]);
   const ttsSpeakingRef = useRef(false);
 
+  // Process TTS queue with Sarvam or browser fallback
   const processTtsQueue = useCallback(() => {
     if (ttsSpeakingRef.current || ttsQueueRef.current.length === 0) return;
-    if (!window.speechSynthesis) return;
 
-    const { text, lang } = ttsQueueRef.current.shift();
+    const { text, langCode, useSarvam } = ttsQueueRef.current.shift();
     ttsSpeakingRef.current = true;
 
-    // Chrome bug: speechSynthesis pauses after ~14s — keep it alive
-    const keepAlive = setInterval(() => {
-      if (window.speechSynthesis.speaking) {
-        window.speechSynthesis.pause();
-        window.speechSynthesis.resume();
+    if (useSarvam && SARVAM_SUPPORTED_LANGUAGES.includes(langCode)) {
+      // Use Sarvam TTS via server
+      console.log(`🔊 Requesting Sarvam TTS [${langCode}]: "${text}"`);
+      
+      if (socketRef.current?.connected) {
+        socketRef.current.emit('request-tts', { text, targetLanguage: langCode });
+        
+        // Set a shorter timeout - don't wait 10 seconds for TTS
+        const timeout = setTimeout(() => {
+          console.warn('⚠️ Sarvam TTS timeout, falling back to browser TTS');
+          ttsSpeakingRef.current = false;
+          // Retry with browser TTS
+          ttsQueueRef.current.unshift({ text, langCode, useSarvam: false });
+          processTtsQueue();
+        }, 5000); // Reduced from 10s to 5s
+
+        // Wait for response
+        const handleTtsResult = (data) => {
+          clearTimeout(timeout);
+          socketRef.current.off('tts-result', handleTtsResult);
+          socketRef.current.off('tts-fallback', handleTtsFallback);
+          socketRef.current.off('tts-error', handleTtsError);
+          
+          try {
+            const audio = new Audio(data.audio);
+            audio.onended = () => {
+              ttsSpeakingRef.current = false;
+              setTimeout(processTtsQueue, 80);
+            };
+            audio.onerror = (e) => {
+              console.error('❌ Audio playback error:', e);
+              ttsSpeakingRef.current = false;
+              // Fallback to browser TTS
+              ttsQueueRef.current.unshift({ text, langCode, useSarvam: false });
+              setTimeout(processTtsQueue, 80);
+            };
+            audio.play();
+            console.log(`✅ Playing Sarvam TTS audio [${langCode}]`);
+          } catch (err) {
+            console.error('❌ Error playing Sarvam TTS:', err);
+            ttsSpeakingRef.current = false;
+            ttsQueueRef.current.unshift({ text, langCode, useSarvam: false });
+            setTimeout(processTtsQueue, 80);
+          }
+        };
+
+        const handleTtsFallback = () => {
+          clearTimeout(timeout);
+          socketRef.current.off('tts-result', handleTtsResult);
+          socketRef.current.off('tts-fallback', handleTtsFallback);
+          socketRef.current.off('tts-error', handleTtsError);
+          
+          console.log('⚠️ Server requested fallback to browser TTS');
+          ttsSpeakingRef.current = false;
+          ttsQueueRef.current.unshift({ text, langCode, useSarvam: false });
+          processTtsQueue();
+        };
+
+        const handleTtsError = (error) => {
+          clearTimeout(timeout);
+          socketRef.current.off('tts-result', handleTtsResult);
+          socketRef.current.off('tts-fallback', handleTtsFallback);
+          socketRef.current.off('tts-error', handleTtsError);
+          
+          console.error('❌ Sarvam TTS error:', error);
+          ttsSpeakingRef.current = false;
+          ttsQueueRef.current.unshift({ text, langCode, useSarvam: false });
+          processTtsQueue();
+        };
+
+        socketRef.current.once('tts-result', handleTtsResult);
+        socketRef.current.once('tts-fallback', handleTtsFallback);
+        socketRef.current.once('tts-error', handleTtsError);
+      } else {
+        console.warn('⚠️ Socket not connected, using browser TTS');
+        ttsSpeakingRef.current = false;
+        ttsQueueRef.current.unshift({ text, langCode, useSarvam: false });
+        processTtsQueue();
       }
-    }, 10000);
+    } else {
+      // Use browser SpeechSynthesis
+      if (!window.speechSynthesis) {
+        ttsSpeakingRef.current = false;
+        setTimeout(processTtsQueue, 80);
+        return;
+      }
 
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = lang;
-    utterance.rate = 1.05;
-    utterance.pitch = 1.0;
-    utterance.volume = 1.0;
+      const langMap = {
+        'en': 'en-IN', 'hi': 'hi-IN', 'ta': 'ta-IN', 'te': 'te-IN',
+        'kn': 'kn-IN', 'ml': 'ml-IN', 'bn': 'bn-IN', 'mr': 'mr-IN',
+        'gu': 'gu-IN', 'pa': 'pa-IN', 'or': 'or-IN', 'ur': 'ur-IN', 'as': 'as-IN'
+      };
+      const lang = langMap[langCode] || langCode || 'en-US';
 
-    utterance.onend = () => {
-      clearInterval(keepAlive);
-      ttsSpeakingRef.current = false;
-      // Process next item after a tiny gap
-      setTimeout(processTtsQueue, 80);
-    };
-    utterance.onerror = (e) => {
-      clearInterval(keepAlive);
-      console.warn('TTS error:', e.error);
-      ttsSpeakingRef.current = false;
-      setTimeout(processTtsQueue, 80);
-    };
+      // Chrome bug: speechSynthesis pauses after ~14s — keep it alive
+      const keepAlive = setInterval(() => {
+        if (window.speechSynthesis.speaking) {
+          window.speechSynthesis.pause();
+          window.speechSynthesis.resume();
+        }
+      }, 10000);
 
-    window.speechSynthesis.speak(utterance);
-    console.log(`🔊 TTS [${lang}]: "${text}"`);
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = lang;
+      utterance.rate = 1.05;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+
+      utterance.onend = () => {
+        clearInterval(keepAlive);
+        ttsSpeakingRef.current = false;
+        setTimeout(processTtsQueue, 80);
+      };
+      utterance.onerror = (e) => {
+        clearInterval(keepAlive);
+        console.warn('TTS error:', e.error);
+        ttsSpeakingRef.current = false;
+        setTimeout(processTtsQueue, 80);
+      };
+
+      window.speechSynthesis.speak(utterance);
+      console.log(`🔊 Browser TTS [${lang}]: "${text}"`);
+    }
   }, []);
 
-  // Speak translated text using browser SpeechSynthesis with queue
+  // Speak translated text - tries Sarvam first for supported languages, falls back to browser
   const speakText = useCallback((text, langCode) => {
-    if (!window.speechSynthesis) return;
-    const langMap = {
-      'en': 'en-US', 'es': 'es-ES', 'fr': 'fr-FR', 'de': 'de-DE',
-      'it': 'it-IT', 'pt': 'pt-PT', 'ru': 'ru-RU', 'ja': 'ja-JP',
-      'ko': 'ko-KR', 'zh': 'zh-CN', 'ar': 'ar-SA', 'hi': 'hi-IN',
-      'tr': 'tr-TR', 'nl': 'nl-NL', 'pl': 'pl-PL'
-    };
-    const lang = langMap[langCode] || langCode || 'en-US';
-
-    // Keep queue short — drop oldest if backed up (> 3 items means we're behind)
-    if (ttsQueueRef.current.length >= 3) {
-      ttsQueueRef.current.shift();
+    // Aggressive queue management to prevent stale audio buildup
+    // Keep only the 2 most recent items (current + 1 pending)
+    const MAX_QUEUE_SIZE = 2;
+    
+    if (ttsQueueRef.current.length >= MAX_QUEUE_SIZE) {
+      const droppedCount = ttsQueueRef.current.length - MAX_QUEUE_SIZE + 1;
+      ttsQueueRef.current.splice(0, droppedCount);
+      console.log(`🗑️ Dropped ${droppedCount} old TTS request(s) to prevent stale audio`);
     }
-    ttsQueueRef.current.push({ text, lang });
+    
+    // Try Sarvam for supported Indian languages
+    const useSarvam = SARVAM_SUPPORTED_LANGUAGES.includes(langCode);
+    ttsQueueRef.current.push({ text, langCode, useSarvam, timestamp: Date.now() });
     processTtsQueue();
   }, [processTtsQueue]);
   const [isRecording, setIsRecording] = useState(false);
@@ -1197,11 +1295,11 @@ function VideoCall() {
       };
 
       // ── Tuning constants ─────────────────────────────────────────────────
-      const SPEECH_THRESHOLD  = 0.012; // RMS above this = speech
-      const SILENCE_THRESHOLD = 0.008; // RMS below this = silence
+      const SPEECH_THRESHOLD  = 0.020; // RMS above this = speech (increased from 0.012 to reduce false triggers)
+      const SILENCE_THRESHOLD = 0.010; // RMS below this = silence (increased from 0.008 for better noise immunity)
       const SILENCE_GAP_MS    = 800;   // ms of silence before we cut the chunk
       const MAX_CHUNK_MS      = 8000;  // hard cap — send even if still speaking
-      const MIN_CHUNK_MS      = 400;   // ignore chunks shorter than this
+      const MIN_CHUNK_MS      = 600;   // ignore chunks shorter than this (increased from 400ms to filter noise bursts)
       const VAD_POLL_MS       = 80;    // how often we sample RMS
 
       // ── VAD state machine ────────────────────────────────────────────────
@@ -1213,37 +1311,50 @@ function VideoCall() {
       let speechStartTime = 0;
       let silenceStartTime = 0;
       let isSpeaking = false;
+      let speechCount = 0; // Track number of speech segments
 
       const sendChunk = () => {
-        if (!recorder || recorder.state !== 'recording') return;
+        if (!recorder || recorder.state !== 'recording') {
+          console.log(`[VAD] ⚠️ Cannot send chunk - recorder state: ${recorder ? recorder.state : 'null'}`);
+          return;
+        }
+        console.log(`[VAD] Stopping recorder to send chunk #${speechCount}`);
         recorder.stop(); // onstop will handle sending
       };
 
       const startRecording = () => {
+        speechCount++;
         chunks = [];
         speechStartTime = Date.now();
         const recStream = new MediaStream([audioTrack]);
         recorder = new MediaRecorder(recStream, { mimeType, audioBitsPerSecond: 32000 });
 
+        let fragmentCount = 0; // Track how many 200ms fragments collected
+
         recorder.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) chunks.push(e.data);
+          if (e.data && e.data.size > 0) {
+            chunks.push(e.data);
+            fragmentCount++;
+            console.log(`[VAD] 📹 Fragment ${fragmentCount} received: ${e.data.size}B (total fragments: ${chunks.length})`);
+          }
         };
 
         recorder.onstop = () => {
           if (!isRunning) return;
           const duration = Date.now() - speechStartTime;
           if (duration < MIN_CHUNK_MS) {
-            console.log(`⚡ Chunk too short (${duration}ms), discarding`);
+            console.log(`[VAD] ⚡ Chunk #${speechCount} too short (${duration}ms), discarding`);
             return;
           }
           const blob = new Blob(chunks, { type: mimeType });
-          console.log(`📦 Sending chunk: ${blob.size}B, ${duration}ms`);
+          console.log(`[VAD] 📦 Speech #${speechCount}: Concatenated ${chunks.length} fragments → ${blob.size}B, ${duration}ms, MIME: ${mimeType}`);
           setTranslationStatus('🗣️ Processing speech...');
 
           const reader = new FileReader();
           reader.readAsDataURL(blob);
           reader.onloadend = () => {
             if (!isRunning || !socketRef.current?.connected) return;
+            console.log(`[VAD] 🚀 Emitting continuous-audio for chunk #${speechCount} (${blob.size}B blob → ${reader.result.length} chars base64)`);
             socketRef.current.emit('continuous-audio', {
               audio: reader.result,
               roomId,
@@ -1251,12 +1362,13 @@ function VideoCall() {
               speakerLanguage: location.state?.speakerLanguage || null // hint for Whisper
             });
             setTranslationStatus('✅ Sent — listening...');
+            console.log(`[VAD] ✅ Chunk #${speechCount} sent successfully, ready for next speech`);
           };
         };
 
-        recorder.onerror = (e) => console.error('❌ Recorder error:', e.error);
+        recorder.onerror = (e) => console.error(`[VAD] ❌ Recorder error for chunk #${speechCount}:`, e.error);
         recorder.start(200); // collect data every 200ms for smooth streaming
-        console.log('🎙️ Recording started');
+        console.log(`[VAD] 🎙️ Recording started for speech #${speechCount}, MIME: ${mimeType}, timeslice: 200ms`);
       };
 
       // ── VAD polling loop ─────────────────────────────────────────────────
@@ -1268,12 +1380,16 @@ function VideoCall() {
         if (!isSpeaking) {
           if (rms >= SPEECH_THRESHOLD) {
             // Speech onset
+            console.log(`[VAD] 🎤 Speech #${speechCount + 1} detected (RMS: ${rms.toFixed(4)})`);
             isSpeaking = true;
             silenceStartTime = 0;
             setTranslationStatus('🎤 Speaking...');
-            console.log(`🗣️ Speech onset (RMS ${rms.toFixed(4)})`);
             startRecording();
           } else {
+            // Silently listening - only log occasionally to avoid spam
+            if (Math.random() < 0.01) { // Log ~1% of polls
+              console.log(`[VAD] 🔇 Listening... (RMS: ${rms.toFixed(4)})`);
+            }
             setTranslationStatus('🔇 Listening...');
           }
         } else {
@@ -1286,9 +1402,9 @@ function VideoCall() {
 
             if (silenceDuration >= SILENCE_GAP_MS) {
               // Silence gap reached — cut the chunk
+              console.log(`[VAD] 🤐 Silence detected for speech #${speechCount} (${silenceDuration}ms), cutting chunk`);
               isSpeaking = false;
               silenceStartTime = 0;
-              console.log(`🔇 Silence gap (${silenceDuration}ms), cutting chunk`);
               sendChunk();
             }
           } else {
@@ -1297,11 +1413,14 @@ function VideoCall() {
 
             if (elapsed >= MAX_CHUNK_MS) {
               // Hard cap reached — send and restart immediately
-              console.log(`⏱️ Max chunk duration reached (${elapsed}ms), splitting`);
+              console.log(`[VAD] ⏱️ Max chunk duration reached for speech #${speechCount} (${elapsed}ms), splitting`);
               sendChunk();
               // Brief pause then restart recording
               setTimeout(() => {
-                if (isRunning && isSpeaking) startRecording();
+                if (isRunning && isSpeaking) {
+                  console.log(`[VAD] 🔄 Restarting recording after max chunk split`);
+                  startRecording();
+                }
               }, 100);
             }
           }
@@ -1312,14 +1431,19 @@ function VideoCall() {
       continuousRecorderRef.current = {
         recorder: null,
         stop: () => {
+          console.log('[VAD] 🛑 Stopping continuous translation...');
           isRunning = false;
           clearInterval(vadInterval);
-          if (recorder && recorder.state === 'recording') recorder.stop();
+          if (recorder && recorder.state === 'recording') {
+            console.log('[VAD] Stopping active recorder');
+            recorder.stop();
+          }
           try { audioContext.close(); } catch (e) {}
+          console.log('[VAD] ✅ Continuous translation stopped');
         }
       };
 
-      console.log('✅ VAD translation loop started');
+      console.log('✅ VAD translation loop started with enhanced logging');
 
     } catch (error) {
       console.error('❌ Error starting continuous translation:', error);

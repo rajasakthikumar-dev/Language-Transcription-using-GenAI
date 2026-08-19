@@ -15,8 +15,8 @@ function JoinRoom() {
     roomId: '',
     passcode: ''
   });
-  const [translationLanguage, setTranslationLanguage] = useState('es');
-  const [speakerLanguage, setSpeakerLanguage] = useState('en');
+  const [translationLanguage, setTranslationLanguage] = useState('en');
+  const [speakerLanguage, setSpeakerLanguage] = useState('ta');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 

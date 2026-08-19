@@ -1,0 +1,12 @@
+[dotenv@17.3.1] injecting env (1) from .env -- tip: ⚙️  override existing env vars with { override: true }
+✅ SARVAM_API_KEY loaded
+📂 Loaded 0 rooms from disk
+🚀 Server running on port 10000
+📹 WebRTC signaling server ready - ADMIN PRIVILEGES ENABLED
+🎤 Audio STT powered by Sarvam AI Saaras v3
+🌐 Translation powered by MyMemory API
+🔊 TTS powered by Sarvam AI Bulbul v3 + browser fallback
+👑 Admin can remove participants and end meetings
+💬 Chat and reactions enabled
+🖐️ Raise hand functionality enabled
+📊 Room statistics enabled

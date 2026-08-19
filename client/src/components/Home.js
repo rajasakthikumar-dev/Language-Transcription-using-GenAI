@@ -35,29 +35,39 @@ function getMeetingStatus(event) {
   }
 }
 
+// Returns true if the meeting should still appear in Upcoming Events
+function isRoomUpcoming(event) {
+  if (event.isActive) return true;
+  const now = new Date();
+  if (event.meetingDate && event.meetingEndTime) {
+    try {
+      const endDt = new Date(`${event.meetingDate}T${event.meetingEndTime}:00`);
+      if (now > endDt) return false;
+    } catch { /* keep if parse fails */ }
+  } else if (event.meetingDate) {
+    try {
+      const endOfDay = new Date(`${event.meetingDate}T23:59:59`);
+      if (now > endOfDay) return false;
+    } catch { /* keep if parse fails */ }
+  }
+  return true;
+}
+
 // Filter out rooms whose end time has passed, or whose meeting date is in the past
 // Active (live) rooms are always kept regardless of time
 function filterExpiredRooms(rooms) {
-  const now = new Date();
-  return rooms.filter(event => {
-    // Always keep active/live rooms
-    if (event.isActive) return true;
-    // If end time is set and has passed, remove it
-    if (event.meetingDate && event.meetingEndTime) {
-      try {
-        const endDt = new Date(`${event.meetingDate}T${event.meetingEndTime}:00`);
-        if (now > endDt) return false;
-      } catch { /* keep if parse fails */ }
-    }
-    // If only a date is set and the whole day has passed, remove it
-    if (event.meetingDate && !event.meetingEndTime) {
-      try {
-        // Give until end of that day (23:59:59)
-        const endOfDay = new Date(`${event.meetingDate}T23:59:59`);
-        if (now > endOfDay) return false;
-      } catch { /* keep if parse fails */ }
-    }
-    return true;
+  return rooms.filter(isRoomUpcoming);
+}
+
+function sortUpcomingRooms(rooms) {
+  return [...rooms].sort((a, b) => {
+    const aTime = a.meetingDate && a.meetingTime
+      ? new Date(`${a.meetingDate}T${a.meetingTime}:00`).getTime()
+      : new Date(a.createdAt || 0).getTime();
+    const bTime = b.meetingDate && b.meetingTime
+      ? new Date(`${b.meetingDate}T${b.meetingTime}:00`).getTime()
+      : new Date(b.createdAt || 0).getTime();
+    return aTime - bTime;
   });
 }
 
@@ -73,17 +83,18 @@ function Home() {
     console.log('📅 Fetching upcoming events from:', API_BASE);
     try {
       const response = await fetch(`${API_BASE}/rooms`);
+      if (!response.ok) {
+        throw new Error(`Server returned ${response.status}`);
+      }
       const serverRooms = await response.json();
       console.log('✅ Fetched rooms from server:', serverRooms.length);
 
-      // Server is the source of truth — filter out expired rooms
-      const active = filterExpiredRooms(serverRooms);
+      // Server is the source of truth — filter out expired rooms and sort by schedule
+      const active = sortUpcomingRooms(filterExpiredRooms(serverRooms));
       setUpcomingEvents(active);
     } catch (error) {
       console.error('❌ Error fetching rooms:', error);
-      // Fallback to localStorage but still filter expired
-      const localRooms = JSON.parse(localStorage.getItem('createdRooms') || '[]');
-      setUpcomingEvents(filterExpiredRooms(localRooms));
+      setUpcomingEvents([]);
     } finally {
       setEventsLoading(false);
     }
@@ -108,8 +119,8 @@ function Home() {
       console.log('🔔 New room created (socket):', newRoom.id);
       setUpcomingEvents(prev => {
         if (prev.find(r => r.id === newRoom.id)) return prev;
-        if (filterExpiredRooms([newRoom]).length === 0) return prev; // skip if already expired
-        return [newRoom, ...prev];
+        if (filterExpiredRooms([newRoom]).length === 0) return prev;
+        return sortUpcomingRooms([newRoom, ...prev]);
       });
     });
 
