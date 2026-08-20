@@ -23,7 +23,6 @@ const ALLOWED_ORIGINS = [
   'https://lgt-2.onrender.com',
   'https://video-call-pro.onrender.com',
   'https://video-call-pro-1.onrender.com'
-  'https://client-transcription.onrender.com'
 ];
 
 const corsOptions = {
