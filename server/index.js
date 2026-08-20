@@ -15,6 +15,7 @@ dotenv.config();
 const app = express();
 
 // Always allow both local dev and Render/ngrok production origins
+// Use CLIENT_ORIGIN env var for production deployment, fallback to hardcoded list
 const ALLOWED_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:3001',
@@ -22,8 +23,15 @@ const ALLOWED_ORIGINS = [
   'https://video-meet-aj54.onrender.com',
   'https://lgt-2.onrender.com',
   'https://video-call-pro.onrender.com',
-  'https://video-call-pro-1.onrender.com'
+  'https://video-call-pro-1.onrender.com',
+  'https://client-transcription.onrender.com' // NEW: Current production frontend
 ];
+
+// Add CLIENT_ORIGIN from environment if provided
+if (process.env.CLIENT_ORIGIN) {
+  ALLOWED_ORIGINS.push(process.env.CLIENT_ORIGIN);
+  console.log(`✅ CLIENT_ORIGIN added to CORS: ${process.env.CLIENT_ORIGIN}`);
+}
 
 const corsOptions = {
   origin: (origin, callback) => {
